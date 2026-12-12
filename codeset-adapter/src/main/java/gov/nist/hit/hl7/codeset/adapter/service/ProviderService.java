@@ -21,4 +21,22 @@ public interface ProviderService {
     public CodesetMetadataResponse getCodesetMetadata(String id) throws IOException, NotFoundException;
     public CodesetVersionMetadataResponse getCodesetVersionMetadata(String id, String version) throws NotFoundException;
 
+    /**
+     * The versions of a code set this provider can serve, oldest first, when
+     * it can only serve what it holds itself. Null when the provider places no
+     * such restriction.
+     */
+    default List<String> heldVersions(String id) {
+        return null;
+    }
+
+    /**
+     * The identifier of a code set as the store spells it. A provider whose
+     * identifiers can be written more than one way gives back the stored one;
+     * any other identifier comes back as it was given.
+     */
+    default String storedIdentifier(String id) {
+        return id;
+    }
+
 }

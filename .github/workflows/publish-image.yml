@@ -56,31 +56,11 @@ jobs:
             ghcr.io/prometheuscomputing/hl7-codesets-adapter-hid:latest
 
       # "The image was built" is not evidence that it serves. Start it against
-      # a MongoDB the way a deployment does and ask it a question.
+      # an empty MongoDB the way a first deployment does and ask it what the
+      # validators and the authoring tool ask: the list, whole sets, single
+      # codes, pinned versions and metadata, all from the copy it ships with.
       - name: Smoke test the image
-        run: |
-          set -euo pipefail
-          IMAGE="ghcr.io/prometheuscomputing/hl7-codesets-adapter-hid:${{ github.event.release.tag_name }}"
-          docker network create smoke
-          docker run -d --name smoke-mongo --network smoke mongo:7
-          docker run -d --name smoke-app --network smoke -p 8080:8080 \
-            -e SPRING_DATA_MONGODB_URI=mongodb://smoke-mongo:27017/codeset-adapter \
-            -e DB_HOST=smoke-mongo -e DB_PORT=27017 -e DB_NAME=codeset-adapter \
-            -e JAVA_OPTS=-Xmx1g "$IMAGE"
-          ok=0
-          for _ in $(seq 1 60); do
-            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://localhost:8080/api/v1/providers || true)"
-            if [ "$code" = "200" ]; then ok=1; break; fi
-            sleep 5
-          done
-          if [ "$ok" -ne 1 ]; then
-            echo "::error::The adapter did not answer /api/v1/providers. Publishing aborted."
-            docker logs smoke-app 2>&1 | tail -200
-            exit 1
-          fi
-          curl -sS http://localhost:8080/api/v1/providers
-          echo
-          echo "Smoke test passed"
+        run: bash ./smoke-test.sh "ghcr.io/prometheuscomputing/hl7-codesets-adapter-hid:${{ github.event.release.tag_name }}"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3

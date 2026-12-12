@@ -22,6 +22,11 @@ public class ExportController {
             @RequestParam(required = false) Boolean allVersions,
             @RequestParam(required = false) Integer maxCodesets) {
 
+        Map<String, Object> refusal = exportService.refusal();
+        if (refusal != null) {
+            return ResponseEntity.ok(refusal);
+        }
+
         boolean allVer = allVersions != null ? allVersions : false;
         int maxCs = maxCodesets != null ? maxCodesets : 0;
         boolean useDefaults = allVersions == null && maxCodesets == null;
