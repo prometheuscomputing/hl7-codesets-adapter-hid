@@ -4,6 +4,7 @@ import gov.nist.hit.hl7.codeset.adapter.exception.NotFoundException;
 import gov.nist.hit.hl7.codeset.adapter.model.Code;
 import gov.nist.hit.hl7.codeset.adapter.model.Codeset;
 import gov.nist.hit.hl7.codeset.adapter.model.CodesetVersion;
+import gov.nist.hit.hl7.codeset.adapter.model.VersionMetadata;
 import gov.nist.hit.hl7.codeset.adapter.model.response.*;
 import gov.nist.hit.hl7.codeset.adapter.repository.CodesetRepository;
 import gov.nist.hit.hl7.codeset.adapter.repository.CodesetVersionRepository;
@@ -78,12 +79,47 @@ public class CodesetServiceImpl implements CodesetService {
         // Execute the aggregation
         Aggregation aggregation = Aggregation.newAggregation(matchOperation, projectionOperation);
         AggregationResults<CodesetMetadataResponse> results = mongoTemplate.aggregate(aggregation, "codeset", CodesetMetadataResponse.class);
-        return results.getMappedResults();
+        // An unknown provider has always listed nothing rather than failed.
+        ProviderService providerService = providerServices.stream()
+                .filter(p -> p.getProvider().getName().equals(provider.toLowerCase())).findFirst().orElse(null);
+        if (providerService == null) {
+            return results.getMappedResults();
+        }
+        List<CodesetMetadataResponse> list = new ArrayList<>();
+        for (CodesetMetadataResponse entry : results.getMappedResults()) {
+            if (keepHeldVersions(providerService, entry)) {
+                list.add(entry);
+            }
+        }
+        return list;
+    }
+
+    /**
+     * Narrows a catalog entry to the versions the provider can serve and names
+     * the newest of them as the latest. False when it can serve none of them.
+     * A held version the catalog does not list is not offered: without its
+     * catalog row a request for it could not be answered.
+     * An entry of a provider that places no restriction is left as it is.
+     */
+    private static boolean keepHeldVersions(ProviderService providerService, CodesetMetadataResponse entry) {
+        List<String> held = providerService.heldVersions(entry.getId());
+        if (held == null) {
+            return true;
+        }
+        List<VersionMetadata> known = entry.getVersions() == null ? List.of() : entry.getVersions();
+        List<VersionMetadata> kept = new ArrayList<>();
+        for (String version : held) {
+            known.stream().filter(v -> version.equals(v.getVersion())).findFirst().ifPresent(kept::add);
+        }
+        entry.setVersions(kept);
+        entry.setLatestStableVersion(kept.isEmpty() ? null : kept.get(kept.size() - 1));
+        return !kept.isEmpty();
     }
 
     @Override
-    public CodesetMetadataResponse getCodesetMetadata(String provider, String id) throws IOException, NotFoundException {
+    public CodesetMetadataResponse getCodesetMetadata(String provider, String requestedId) throws IOException, NotFoundException {
         ProviderService providerService = provider(provider);
+        String id = providerService.storedIdentifier(requestedId);
         try {
             CodesetMetadataResponse codesetMetadataResponse = providerService.getCodesetMetadata(id);
             return codesetMetadataResponse;
@@ -104,6 +140,9 @@ public class CodesetServiceImpl implements CodesetService {
             Aggregation aggregation = Aggregation.newAggregation(matchOperation, projectionOperation);
             AggregationResults<CodesetMetadataResponse> results = mongoTemplate.aggregate(aggregation, "codeset", CodesetMetadataResponse.class);
             CodesetMetadataResponse fallback = results.getUniqueMappedResult();
+            if (fallback != null && !keepHeldVersions(providerService, fallback)) {
+                fallback = null;
+            }
             if (fallback == null) {
                 throw new NotFoundException("Codeset " + id + " not found for provider " + provider);
             }
@@ -130,19 +169,30 @@ public class CodesetServiceImpl implements CodesetService {
 //    }
 
     @Override
-    public CodesetVersionMetadataResponse getCodesetVersionMetadata(String provider, String id, String version) throws IOException, NotFoundException {
+    public CodesetVersionMetadataResponse getCodesetVersionMetadata(String provider, String requestedId, String version) throws IOException, NotFoundException {
         ProviderService providerService = provider(provider);
+        String id = providerService.storedIdentifier(requestedId);
         return providerService.getCodesetVersionMetadata(id, version);
 
     }
 
-    public CodesetResponse getCodeset(String provider, String id, CodesetSearchCriteria searchCriteria) throws IOException, NotFoundException {
+    public CodesetResponse getCodeset(String provider, String requestedId, CodesetSearchCriteria searchCriteria) throws IOException, NotFoundException {
         ProviderService providerService = provider(provider);
+        // Two PHIN VADS identifiers end with a space. A client that puts one
+        // at the end of a URL sends it without the space, so the store is
+        // asked for the spelling it has.
+        String id = providerService.storedIdentifier(requestedId);
 
 
         String version = searchCriteria.getVersion();
         if (version == null) {
             version = providerService.getLatestVersion(id);
+        }
+        List<String> held = providerService.heldVersions(id);
+        if (held != null && (version == null || !held.contains(version))) {
+            throw new NotFoundException(version == null
+                    ? "Code set " + id + " is not available from this service."
+                    : "Version " + version + " of code set " + id + " is not available from this service.");
         }
         if(version == null) {
             throw new IOException("Error while retrieving latest version from Phinvads web service");
@@ -200,9 +250,23 @@ public class CodesetServiceImpl implements CodesetService {
         }
 
         Codeset codeset = codesetRepository.findByIdentifier(id).orElse(null);
+        if (held != null) {
+            // "Latest" is the newest version there are codes for, which can be
+            // older than the last one the catalog knows about.
+            String newest = held.get(held.size() - 1);
+            Date published = codeset == null || codeset.getVersions() == null ? null
+                    : codeset.getVersions().stream().filter(v -> newest.equals(v.getVersion()))
+                            .map(VersionMetadata::getDate).filter(Objects::nonNull).findFirst().orElse(null);
+            codesetResponse.setLatestStableVersion(new VersionMetadata(newest, published));
+        }
         CodesetVersion codesetVersion = codesetVersionRepository.findByCodesetIdAndVersion(codeset.getId(), version).orElse(null);
         String versionId = codesetResponse.getVersion().getId();
-        boolean storedLocally = !CodesetVersion.CodesStatus.NOT_NEEDED.equals(codesetVersion.getCodesStatus());
+        // A provider that serves only what it holds cannot finish an import
+        // that was cut short, so only a completed one is read from the store;
+        // anything else comes from the provider's own copy.
+        boolean storedLocally = held != null
+                ? CodesetVersion.CodesStatus.SAVED.equals(codesetVersion.getCodesStatus())
+                : !CodesetVersion.CodesStatus.NOT_NEEDED.equals(codesetVersion.getCodesStatus());
         String match = searchCriteria.getMatch();
         // `version` is reassigned above; the loader lambda needs a final copy.
         String resolvedVersion = version;
@@ -216,7 +280,13 @@ public class CodesetServiceImpl implements CodesetService {
         String key = provider.toLowerCase() + "|" + id + "|" + resolvedVersion;
         Supplier<List<Code>> loader = () -> {
             try {
-                return wholeSet(providerService, id, resolvedVersion, versionId, storedLocally);
+                List<Code> all = wholeSet(providerService, id, resolvedVersion, versionId, storedLocally);
+                if (held != null && all.isEmpty()) {
+                    // The provider says it holds this version, yet nothing came back.
+                    // An empty set would make a validator reject every code.
+                    throw new IOException("No codes could be read for version " + resolvedVersion + " of code set " + id);
+                }
+                return all;
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }

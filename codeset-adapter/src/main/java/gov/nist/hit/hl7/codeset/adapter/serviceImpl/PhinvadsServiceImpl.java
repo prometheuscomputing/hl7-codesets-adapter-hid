@@ -68,6 +68,10 @@ public class PhinvadsServiceImpl implements ProviderService {
     private final TtlCache<String, List<ValueSetVersion>> versionsMemo;
     private final TtlCache<String, String> latestVersionMemo;
     private final TtlCache<String, CodeSystem> codeSystemMemo;
+    // Null while PHIN VADS is consulted live. CDC retired the service on
+    // 2026-11-16; with this set the adapter answers from what it holds and
+    // never dials it.
+    private final LocalCodeSets local;
     private final Object[] importLocks = new Object[64];
     {
         for (int i = 0; i < importLocks.length; i++) {
@@ -78,8 +82,12 @@ public class PhinvadsServiceImpl implements ProviderService {
 
     @Autowired
     public PhinvadsServiceImpl(CodesetRepository codesetRepository, CodesetVersionRepository codesetVersionRepository,
-                               @Value("${codeset.metadata-cache.ttl-hours:24}") long metadataTtlHours) throws NoSuchAlgorithmException, KeyManagementException {
-        this(codesetRepository, codesetVersionRepository, createPhinvadsProxy(), metadataTtlHours);
+                               @Value("${codeset.metadata-cache.ttl-hours:24}") long metadataTtlHours,
+                               @Value("${phinvads.live.enabled:false}") boolean live,
+                               LocalCodeSets local, PhinvadsFallbackService fallbackService,
+                               MongoOperations mongoOps) throws NoSuchAlgorithmException, KeyManagementException {
+        this(codesetRepository, codesetVersionRepository, live ? createPhinvadsProxy() : null, metadataTtlHours,
+                live ? null : local, fallbackService, mongoOps);
     }
 
     /**
@@ -88,6 +96,23 @@ public class PhinvadsServiceImpl implements ProviderService {
      */
     PhinvadsServiceImpl(CodesetRepository codesetRepository, CodesetVersionRepository codesetVersionRepository,
                         VocabService service, long metadataTtlHours) {
+        this(codesetRepository, codesetVersionRepository, service, metadataTtlHours, null, null, null);
+    }
+
+    /**
+     * With {@code local} set the provider is offline: every answer comes from
+     * the exported files and the store, and {@code service} is not used.
+     */
+    PhinvadsServiceImpl(CodesetRepository codesetRepository, CodesetVersionRepository codesetVersionRepository,
+                        VocabService service, long metadataTtlHours, LocalCodeSets local,
+                        PhinvadsFallbackService fallbackService, MongoOperations mongoOps) {
+        this.local = local;
+        if (fallbackService != null) {
+            this.fallbackService = fallbackService;
+        }
+        if (mongoOps != null) {
+            this.mongoOps = mongoOps;
+        }
         this.codesetRepository = codesetRepository;
         this.codesetVersionRepository = codesetVersionRepository;
         this.service = service;
@@ -146,6 +171,14 @@ public class PhinvadsServiceImpl implements ProviderService {
 
     @PostConstruct
     public void initPhinvads() throws IOException {
+        if (local != null) {
+            int written = PhinvadsCatalog.reconcile(mongoOps, PhinvadsCatalog.bundled());
+            log.info("PHIN VADS is retired; serving the local copy ({})",
+                    written > 0 ? written + " code sets written to the store" : "the store already has the catalog");
+            // Read the list of held versions now, so the first request does not pay for it.
+            local.load();
+            return;
+        }
         System.out.println("************ INIT PHINVADS VALUESET METADATA");
         try {
             updateCodesets();
@@ -273,6 +306,9 @@ public class PhinvadsServiceImpl implements ProviderService {
 
     @Override
     public String getLatestVersion(String id) throws IOException {
+        if (local != null) {
+            return local.newestVersion(id);
+        }
         try {
             return latestVersionMemo.computeIfAbsent(id, () -> {
                 ValueSetVersionSearchCriteriaDto criteria = new ValueSetVersionSearchCriteriaDto();
@@ -389,6 +425,9 @@ public class PhinvadsServiceImpl implements ProviderService {
 
     @Override
     public void getCodesetAndSave(String id, String version) throws IOException {
+        if (local != null) {
+            return;
+        }
         try {
             // Metadata first, outside any lock: on a cold memo during a CDC
             // outage these calls time out, and callers should do that side
@@ -462,6 +501,9 @@ public class PhinvadsServiceImpl implements ProviderService {
 
     @Override
     public List<Code> getCodes(String id, String version, String match) throws IOException {
+        if (local != null) {
+            return getCodesFromFallback(id, version, match);
+        }
         try {
             ValueSetVersion valuesetVersion = getValuesetVersion(id, version);
             if (valuesetVersion == null) {
@@ -525,6 +567,9 @@ public class PhinvadsServiceImpl implements ProviderService {
     }
 
     public CodesetMetadataResponse getCodesetMetadata(String id) throws NotFoundException, IOException {
+        if (local != null) {
+            throw new IOException("PHIN VADS is retired; code set metadata comes from the local catalog");
+        }
         ValueSet valueset = getValueset(id);
         if(valueset == null){
             throw new IOException("Error while retrieving data from Phinvads web service");
@@ -549,6 +594,9 @@ public class PhinvadsServiceImpl implements ProviderService {
 
     @Override
     public CodesetVersionMetadataResponse getCodesetVersionMetadata(String id, String version) throws NotFoundException {
+        if (local != null) {
+            return localVersionMetadata(id, version);
+        }
         ValueSet valueset = getValueset(id);
         if(valueset == null){
             throw new NotFoundException("Error while retrieving code set data from Phinvads web service");
@@ -569,6 +617,54 @@ public class PhinvadsServiceImpl implements ProviderService {
         codesetMetadataResponse.setNumberOfCodes(valueSetConcepts.size());
 
         return codesetMetadataResponse;
+    }
+
+    /** False once PHIN VADS is no longer consulted and every answer comes from the local copy. */
+    public boolean isLive() {
+        return local == null;
+    }
+
+    @Override
+    public List<String> heldVersions(String id) {
+        return local == null ? null : local.versions(id);
+    }
+
+    @Override
+    public String storedIdentifier(String id) {
+        return local == null ? id : local.identifier(id);
+    }
+
+    private CodesetVersionMetadataResponse localVersionMetadata(String id, String version) throws NotFoundException {
+        Codeset codeset = codesetRepository.findByIdentifier(id).orElse(null);
+        if (codeset == null || !local.holds(id, version)) {
+            throw new NotFoundException("Version " + version + " of code set " + id + " is not available."
+                    + " CDC retired PHIN VADS on 2026-11-16 and this service did not keep that version.");
+        }
+        CodesetVersionMetadataResponse response = new CodesetVersionMetadataResponse();
+        response.setId(id);
+        response.setName(codeset.getName());
+        response.setVersion(version);
+        if (codeset.getVersions() != null) {
+            codeset.getVersions().stream().filter(v -> version.equals(v.getVersion())).findFirst()
+                    .ifPresent(v -> response.setDate(v.getDate()));
+        }
+        response.setNumberOfCodes(countLocalCodes(codeset, version));
+        return response;
+    }
+
+    /** Codes held for one version: the exported file when there is one, the store otherwise. */
+    private int countLocalCodes(Codeset codeset, String version) throws NotFoundException {
+        try {
+            if (fallbackService != null && fallbackService.hasFallbackData(codeset.getIdentifier(), version)) {
+                return fallbackService.countCodes(codeset.getIdentifier(), version);
+            }
+        } catch (IOException e) {
+            throw new NotFoundException("The local copy of code set " + codeset.getIdentifier() + " version " + version
+                    + " could not be read: " + e.getMessage());
+        }
+        return codesetVersionRepository.findByCodesetIdAndVersion(codeset.getId(), version)
+                .map(v -> (int) mongoOps.count(Query.query(Criteria.where("codesetversionId").is(v.getId())), Code.class))
+                .orElse(0);
     }
 
 }

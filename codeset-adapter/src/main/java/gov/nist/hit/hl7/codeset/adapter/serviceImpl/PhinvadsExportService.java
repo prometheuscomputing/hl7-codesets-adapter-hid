@@ -90,12 +90,25 @@ public class PhinvadsExportService {
     }
 
 
+    /** Why an export cannot start, or null when it can. */
+    public Map<String, Object> refusal() {
+        if (phinvadsService.isLive()) {
+            return null;
+        }
+        return Map.of("status", "RETIRED",
+                "message", "CDC retired PHIN VADS on 2026-11-16; there is no service left to export from.");
+    }
+
     public Map<String, Object> runFullExport() {
         return runFullExport(exportAllVersionsDefault, maxCodesetsDefault);
     }
 
 
     public Map<String, Object> runFullExport(boolean allVersions, int maxCodesets) {
+        Map<String, Object> refusal = refusal();
+        if (refusal != null) {
+            return refusal;
+        }
         if (running.getAndSet(true)) {
             return Map.of("status", "ALREADY_RUNNING", "message", "Export is already in progress. Check /status.");
         }

@@ -21,6 +21,8 @@ import java.util.zip.GZIPInputStream;
 public class PhinvadsFallbackService {
 
     private static final Logger log = LoggerFactory.getLogger(PhinvadsFallbackService.class);
+    // Folders are named by OID. Two PHIN VADS code sets carry a trailing space
+    // in their OID; their folders do not, so every lookup trims the OID first.
     private static final String CLASSPATH_BASE = "data/phinvads-export";
 
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -29,9 +31,54 @@ public class PhinvadsFallbackService {
     @Value("${phinvads.export.dir:./data/phinvads-export}")
     private String exportDir;
 
+    public PhinvadsFallbackService() {
+    }
+
+    PhinvadsFallbackService(String exportDir) {
+        this.exportDir = exportDir;
+    }
+
+    /** Every exported version, per code set OID: the files on disk and the ones bundled in the jar. */
+    public Map<String, Set<String>> exportedVersions() {
+        Map<String, Set<String>> out = new HashMap<>();
+        Path dir = Path.of(exportDir);
+        if (Files.isDirectory(dir)) {
+            try (var files = Files.walk(dir, 2)) {
+                files.filter(p -> p.getNameCount() == dir.getNameCount() + 2)
+                        .filter(p -> p.getFileName().toString().endsWith(".json.gz"))
+                        .filter(this::isValidFile)
+                        .forEach(p -> addVersion(out, p.getParent().getFileName().toString(), p.getFileName().toString()));
+            } catch (IOException e) {
+                log.error("Error listing exported versions in {}: {}", dir, e.getMessage());
+            }
+        }
+        try {
+            for (Resource resource : resolver.getResources("classpath*:" + CLASSPATH_BASE + "/*/*.json.gz")) {
+                String oid = extractOid(resource);
+                if (oid != null && resource.getFilename() != null) {
+                    addVersion(out, oid, resource.getFilename());
+                }
+            }
+        } catch (IOException e) {
+            log.error("Error listing bundled versions: {}", e.getMessage());
+        }
+        return out;
+    }
+
+    private static void addVersion(Map<String, Set<String>> out, String oid, String fileName) {
+        String version = fileName.replace(".json.gz", "");
+        if (isInteger(version)) {
+            out.computeIfAbsent(oid, k -> new HashSet<>()).add(version);
+        }
+    }
+
+    public int countCodes(String oid, String version) throws IOException {
+        return readCodes(oid, version, null).size();
+    }
+
 
     public boolean hasFallbackData(String oid, String version) {
-        Path file = Path.of(exportDir, oid, version + ".json.gz");
+        Path file = Path.of(exportDir, oid.trim(), version + ".json.gz");
         if (Files.exists(file) && isValidFile(file)) {
             return true;
         }
@@ -40,7 +87,7 @@ public class PhinvadsFallbackService {
 
 
     public String findLatestExportedVersion(String oid) {
-        Path codesetDir = Path.of(exportDir, oid);
+        Path codesetDir = Path.of(exportDir, oid.trim());
         if (Files.exists(codesetDir)) {
             try (var files = Files.list(codesetDir)) {
                 String latest = files
@@ -59,7 +106,7 @@ public class PhinvadsFallbackService {
 
         // Fall back to the data bundled inside the jar
         try {
-            Resource[] resources = resolver.getResources("classpath*:" + CLASSPATH_BASE + "/" + oid + "/*.json.gz");
+            Resource[] resources = resolver.getResources("classpath*:" + CLASSPATH_BASE + "/" + oid.trim() + "/*.json.gz");
             return Arrays.stream(resources)
                     .map(Resource::getFilename)
                     .filter(Objects::nonNull)
@@ -74,9 +121,10 @@ public class PhinvadsFallbackService {
     }
 
     public List<Code> readCodes(String oid, String version, String match) throws IOException {
-        Path file = Path.of(exportDir, oid, version + ".json.gz");
+        Path file = Path.of(exportDir, oid.trim(), version + ".json.gz");
 
-        if (Files.exists(file)) {
+        // Same test as hasFallbackData: a stub of a few bytes is not an export.
+        if (Files.exists(file) && isValidFile(file)) {
             log.info("Reading fallback data from file: {} (match={})", file, match);
             try (InputStream fis = Files.newInputStream(file)) {
                 return parseCodes(fis, file.toString(), match);
@@ -127,7 +175,7 @@ public class PhinvadsFallbackService {
     }
 
     private Resource classpathResource(String oid, String version) {
-        return resolver.getResource("classpath:" + CLASSPATH_BASE + "/" + oid + "/" + version + ".json.gz");
+        return resolver.getResource("classpath:" + CLASSPATH_BASE + "/" + oid.trim() + "/" + version + ".json.gz");
     }
 
 
